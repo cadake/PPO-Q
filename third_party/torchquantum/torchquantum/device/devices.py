@@ -34,7 +34,59 @@ from typing import Union
 __all__ = ["QuantumDevice"]
 
 
-class QuantumDevice(nn.Module):
+class _PendingStateDevice(nn.Module):
+    """A public buffer read materializes queued gates. Replacing it cancels them."""
+
+    def __init__(self):
+        super().__init__()
+        self.__dict__["_tq_fusion_buf"] = None
+        self.__dict__["_tq_pending_flush"] = None
+        self.__dict__["_tq_flushing"] = False
+
+    @property
+    def has_pending(self):
+        return (self.__dict__.get("_tq_fusion_buf") is not None
+                or self.__dict__.get("_tq_pending_flush") is not None)
+
+    def _flush_pending_memory(self):
+        pending = self._tq_pending_flush
+        if pending is not None:
+            self.__dict__["_tq_pending_flush"] = None
+            pending()
+
+    def flush_pending(self):
+        if self._tq_flushing or not self.has_pending:
+            return
+        self.__dict__["_tq_flushing"] = True
+        try:
+            fusion_buf = self._tq_fusion_buf
+            if fusion_buf is not None:
+                self.__dict__["_tq_fusion_buf"] = None
+                fusion_buf()
+            self._flush_pending_memory()
+        finally:
+            self.__dict__["_tq_flushing"] = False
+
+    def discard_pending(self):
+        self.__dict__["_tq_fusion_buf"] = None
+        self.__dict__["_tq_pending_flush"] = None
+
+    def __getattr__(self, name):
+        if (name == type(self)._tq_buffer_name
+                and self.has_pending and not self._tq_flushing):
+            self.flush_pending()
+        return super().__getattr__(name)
+
+    def __setattr__(self, name, value):
+        if (name == type(self)._tq_buffer_name
+                and self.has_pending and not self._tq_flushing):
+            self.discard_pending()
+        super().__setattr__(name, value)
+
+
+class QuantumDevice(_PendingStateDevice):
+    _tq_buffer_name = "states"
+
     def __init__(
         self,
         n_wires: int,
@@ -67,11 +119,16 @@ class QuantumDevice(nn.Module):
         self.register_buffer("state", _state)
 
         repeat_times = [bsz] + [1] * len(self.state.shape)  # type: ignore
-        self._states = self.state.repeat(*repeat_times)  # type: ignore
-        self.register_buffer("states", self._states)
+        self.register_buffer("states", self.state.repeat(*repeat_times))
 
         self.record_op = record_op
         self.op_history = []
+
+    def _get_raw_states(self):
+        return self._buffers["states"]
+
+    def _set_raw_states(self, val):
+        self._buffers["states"] = val
 
     def reset_op_history(self):
         """Resets the all Operation of the quantum device"""

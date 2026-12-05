@@ -23,17 +23,19 @@ SOFTWARE.
 """
 
 import torch
-import torch.nn as nn
 import numpy as np
 
 from torchquantum.macro import C_DTYPE
 from torchquantum.functional import func_name_dict, func_name_dict_collect
 from typing import Union
+from .devices import _PendingStateDevice
 
 __all__ = ["NoiseDevice"]
 
 
-class NoiseDevice(nn.Module):
+class NoiseDevice(_PendingStateDevice):
+    _tq_buffer_name = "densities"
+
     def __init__(
         self,
         n_wires: int,
@@ -67,11 +69,16 @@ class NoiseDevice(nn.Module):
         self.register_buffer("density", _density)
 
         repeat_times = [bsz] + [1] * len(self.density.shape)  # type: ignore
-        self._densities = self.density.repeat(*repeat_times)  # type: ignore
-        self.register_buffer("densities", self._densities)
+        self.register_buffer("densities", self.density.repeat(*repeat_times))
 
         self.record_op = record_op
         self.op_history = []
+
+    def _get_raw_densities(self):
+        return self._buffers["densities"]
+
+    def _set_raw_densities(self, val):
+        self._buffers["densities"] = val
 
     @property
     def name(self):

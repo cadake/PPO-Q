@@ -26,6 +26,14 @@ __version__ = "0.1.8"
 __author__ = "TorchQuantum Authors"
 
 from .macro import *
+from importlib import import_module as _import_module
+from . import functional
+from .functional.memory_opt import _reset, checkpoint_block, flush_device, get_memory_mode
+
+# Bind the in-place reset boundary before device methods and operators capture it.
+_import_module(".functional.reset", __name__).reset = functional.reset = _reset
+functional.func_name_dict["reset"] = _reset
+
 from .device import *
 from .module import *
 from .operator import *

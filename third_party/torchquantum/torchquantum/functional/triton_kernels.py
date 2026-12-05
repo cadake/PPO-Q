@@ -177,15 +177,21 @@ def _launch_config(state, mat, bits):
     stride = 1 << (state.ndim - 1)
     dim = mat.shape[-1]
     count = stride // dim
+    options = {}
     if count <= 16:
         block, warps = 16, 1
     elif count <= 64:
         block, warps = 64, 2
+    elif len(bits) == 1 and count >= 65536:
+        block, warps = 1024, 8
+        options["num_stages"] = 1
     else:
         block, warps = 256, 4
     mat_stride = dim * dim if mat.ndim == 3 and mat.shape[0] > 1 else 0
     grid = (triton.cdiv(count, block), batch)
-    return grid, (count, stride, mat_stride, *bits), {"BLOCK": block, "num_warps": warps}
+    options["BLOCK"] = block
+    options["num_warps"] = warps
+    return grid, (count, stride, mat_stride, *bits), options
 
 
 def _forward(state, mat, bits):
@@ -201,12 +207,59 @@ def _forward(state, mat, bits):
     return out
 
 
+def _gate_bits(state, wires):
+    bits = tuple(state.ndim - 2 - int(w) for w in wires)
+    if len(bits) == 1:
+        return bits
+    if len(bits) == 2:
+        return (*bits, min(bits), max(bits))
+    raise ValueError("a fused unitary requires one or two wires")
+
+
+def _unitary_backward(state, mat, grad_out, bits, need_state, need_mat):
+    if not (need_state or need_mat):
+        return None, None
+    grad_out = _packed(grad_out)
+    if not need_mat:
+        adjoint = _packed(mat.conj().transpose(-1, -2))
+        return _forward(grad_out, adjoint, bits), None
+
+    grad_state = torch.empty_like(state) if need_state else None
+    grad_mat = torch.zeros_like(mat)
+    if state.shape[0]:
+        grid, args, options = _launch_config(state, mat, bits)
+        kernel = _tq_1q_bwd_kernel if len(bits) == 1 else _tq_2q_bwd_kernel
+        grad_out_real = torch.view_as_real(grad_out.flatten(1))
+        grad_state_real = (
+            torch.view_as_real(grad_state.flatten(1)) if need_state else grad_out_real
+        )
+        with torch.cuda.device(state.device):
+            kernel[grid](
+                torch.view_as_real(state.flatten(1)), torch.view_as_real(mat),
+                grad_out_real, grad_state_real, torch.view_as_real(grad_mat), *args,
+                NEED_STATE_GRAD=need_state, NEED_MAT_GRAD=True,
+                IS_BATCH_MAT=mat.ndim == 3 and mat.shape[0] > 1, **options,
+            )
+    return grad_state, grad_mat
+
+
+def triton_unitary_bwd_direct(state_in, mat, grad_out, wires, need_state_grad=True,
+                             need_mat_grad=True):
+    """Run the fused gate VJP from a reconstructed input state."""
+    wires = (wires,) if isinstance(wires, Integral) else tuple(wires)
+    _check_inputs(state_in, mat, wires)
+    if (grad_out.shape != state_in.shape or grad_out.dtype != state_in.dtype
+            or grad_out.device != state_in.device):
+        raise ValueError("grad_out must match the input state")
+    return _unitary_backward(_packed(state_in) if need_mat_grad else None, _packed(mat),
+                             grad_out, _gate_bits(state_in, wires), need_state_grad, need_mat_grad)
+
+
 class _ApplyUnitary(torch.autograd.Function):
     @staticmethod
     def forward(ctx, state, mat, wires):
         _check_inputs(state, mat, wires)
-        bits = tuple(state.ndim - 2 - int(w) for w in wires)
-        ctx.bits = bits if len(bits) == 1 else (*bits, min(bits), max(bits))
+        ctx.bits = _gate_bits(state, wires)
         trainable_mat = mat.requires_grad
         ctx.saved_state = trainable_mat
         state, mat = _packed(state), _packed(mat)
@@ -220,37 +273,12 @@ class _ApplyUnitary(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out):
         need_state, need_mat, _ = ctx.needs_input_grad
-        if not (need_state or need_mat):
-            return None, None, None
-        grad_out = _packed(grad_out)
         if ctx.saved_state:
             state, mat = ctx.saved_tensors
         else:
             state = None
             (mat,) = ctx.saved_tensors
-        if not need_mat:
-            adjoint = _packed(mat.conj().transpose(-1, -2))
-            return _forward(grad_out, adjoint, ctx.bits), None, None
-
-        grad_state = torch.empty_like(state) if need_state else None
-        grad_mat = torch.zeros_like(mat)
-        if state.shape[0]:
-            grid, args, options = _launch_config(state, mat, ctx.bits)
-            kernel = _tq_1q_bwd_kernel if len(ctx.bits) == 1 else _tq_2q_bwd_kernel
-            grad_out_real = torch.view_as_real(grad_out.flatten(1))
-            grad_state_real = (
-                torch.view_as_real(grad_state.flatten(1)) if need_state else grad_out_real
-            )
-            with torch.cuda.device(state.device):
-                kernel[grid](
-                    torch.view_as_real(state.flatten(1)), torch.view_as_real(mat),
-                    grad_out_real, grad_state_real,
-                    torch.view_as_real(grad_mat), *args,
-                    NEED_STATE_GRAD=need_state, NEED_MAT_GRAD=True,
-                    IS_BATCH_MAT=mat.ndim == 3 and mat.shape[0] > 1,
-                    **options,
-                )
-        return grad_state, grad_mat, None
+        return (*_unitary_backward(state, mat, grad_out, ctx.bits, need_state, need_mat), None)
 
 
 def triton_apply_unitary_1q(state: torch.Tensor, mat: torch.Tensor, wire: int) -> torch.Tensor:

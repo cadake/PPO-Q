@@ -354,11 +354,18 @@ def _angle(theta, state):
     return _packed(theta.reshape(-1).to(device=state.device, dtype=torch.float32))
 
 
-def _launch(kernel, state, out, divisor, pointers, args, **options):
+def _launch(kernel, state, out, divisor, pointers, args, *, block=None, warps=None,
+            num_stages=None, **options):
     if state.shape[0]:
         stride = 1 << (state.ndim - 1)
         count = stride // divisor
-        block, warps = (16, 1) if count <= 16 else (64, 2) if count <= 64 else (256, 4)
+        default_block, default_warps = (
+            (16, 1) if count <= 16 else (64, 2) if count <= 64 else (256, 4)
+        )
+        block = default_block if block is None else block
+        warps = default_warps if warps is None else warps
+        if num_stages is not None:
+            options["num_stages"] = num_stages
         grid = (triton.cdiv(count, block), state.shape[0])
         with torch.cuda.device(state.device):
             kernel[grid](torch.view_as_real(state), torch.view_as_real(out), *pointers,
@@ -387,6 +394,24 @@ def _apply_angle(state, theta, bits, op, sign, *, backward=False, saved_state=No
     _launch(_angle_kernel(rot, backward), state, out if need_state else state,
             2 if rot else 1, pointers, args, **options)
     return out, grad_theta
+
+
+def triton_angle_bwd_direct(state_in, theta, grad_out, wires, op, inverse=False,
+                            need_state_grad=True):
+    """Apply an angle gate's VJP and restore the original parameter layout."""
+    rot = op in ("rx", "ry")
+    arity = 1 if rot else _gate_arity(op, PARAM_DIAG_ARITY)
+    wires = _wires(wires, _n_qubit(state_in), arity)
+    if (grad_out.shape != state_in.shape or grad_out.dtype != state_in.dtype
+            or grad_out.device != state_in.device):
+        raise ValueError("grad_out must match the input state")
+    bits = _bits(state_in, wires)
+    if not rot:
+        bits += (0,) * (2 - arity)
+    dx, dt = _apply_angle(_packed(grad_out), _angle(theta, state_in), bits, op,
+                          -1.0 if inverse else 1.0, backward=True,
+                          saved_state=_packed(state_in), need_state=need_state_grad)
+    return dx, dt.reshape(theta.shape).to(theta)
 
 
 class _ApplyAngle(torch.autograd.Function):
@@ -449,7 +474,9 @@ def triton_apply_rot_1q_density(density, theta, wire, axis, inverse=False):
 def _pair_forward(state, ry, rz, bit, inverse):
     out = torch.empty_like(state)
     strides = (int(ry.numel() > 1), int(rz.numel() > 1))
-    _launch(_tq_ry_rz_fwd_kernel, state, out, 2, (ry, rz), (*strides, bit), INVERSE=inverse)
+    extra = {"warps": 8, "num_stages": 1} if (1 << (state.ndim - 1)) // 2 >= 65536 else {}
+    _launch(_tq_ry_rz_fwd_kernel, state, out, 2, (ry, rz), (*strides, bit),
+            INVERSE=inverse, **extra)
     return out
 
 
@@ -480,10 +507,39 @@ class _ApplyRyRz(torch.autograd.Function):
         pointers = (ry, rz, torch.view_as_real(saved[0]),
                     dy if need_ry else ry, dz if need_rz else rz)
         args = (int(ry.numel() > 1), int(rz.numel() > 1), ctx.bit)
+        extra = {"warps": 2, "num_stages": 2} if (1 << (grad_out.ndim - 1)) // 2 >= 65536 else {}
         _launch(_tq_ry_rz_bwd_kernel, grad_out, dx if need_state else grad_out, 2,
                 pointers, args, INVERSE=ctx.inverse, NEED_STATE_GRAD=need_state,
-                NEED_RY=need_ry, NEED_RZ=need_rz)
+                NEED_RY=need_ry, NEED_RZ=need_rz, **extra)
         return dx, dy, dz, None, None
+
+
+def triton_ry_rz_pair_bwd_direct(state_in, ry_theta, rz_theta, grad_out, wire, inverse=False,
+                                need_state_grad=True, need_ry=True, need_rz=True):
+    """Compute the fused pair VJP, restoring each requested angle's shape and dtype."""
+    wires = _wires(wire, _n_qubit(state_in), 1)
+    (bit,) = _bits(state_in, wires)
+    if (grad_out.shape != state_in.shape or grad_out.dtype != state_in.dtype
+            or grad_out.device != state_in.device):
+        raise ValueError("grad_out must match the input state")
+    if not (need_state_grad or need_ry or need_rz):
+        return None, None, None
+    ry, rz = _angle(ry_theta, state_in), _angle(rz_theta, state_in)
+    grad_out = _packed(grad_out)
+    if not (need_ry or need_rz):
+        return _pair_forward(grad_out, ry, rz, bit, not inverse), None, None
+    dx = torch.empty_like(grad_out) if need_state_grad else None
+    dy = torch.zeros_like(ry) if need_ry else None
+    dz = torch.zeros_like(rz) if need_rz else None
+    pointers = (ry, rz, torch.view_as_real(_packed(state_in)),
+                dy if need_ry else ry, dz if need_rz else rz)
+    args = (int(ry.numel() > 1), int(rz.numel() > 1), bit)
+    extra = {"warps": 2, "num_stages": 2} if (1 << (grad_out.ndim - 1)) // 2 >= 65536 else {}
+    _launch(_tq_ry_rz_bwd_kernel, grad_out, dx if need_state_grad else grad_out, 2,
+            pointers, args, INVERSE=inverse, NEED_STATE_GRAD=need_state_grad,
+            NEED_RY=need_ry, NEED_RZ=need_rz, **extra)
+    return (dx, dy.reshape(ry_theta.shape).to(ry_theta) if need_ry else None,
+            dz.reshape(rz_theta.shape).to(rz_theta) if need_rz else None)
 
 
 def triton_apply_ry_rz_pair(state, ry_theta, rz_theta, wire, inverse=False):
@@ -637,6 +693,8 @@ def triton_apply_param_diag_density(density, theta, wires, op, inverse=False):
 
 __all__ = [
     "can_use_triton_tier2_state", "can_use_triton_tier2_density", "can_use_triton_tier2_angle",
+    "triton_angle_bwd_direct",
+    "triton_ry_rz_pair_bwd_direct",
     "triton_apply_rot_1q", "triton_apply_rot_1q_density",
     "triton_apply_ry_rz_pair", "triton_apply_ry_rz_pair_density",
     "triton_apply_cnot", "triton_apply_cnot_density",

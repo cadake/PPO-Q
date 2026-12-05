@@ -78,12 +78,16 @@ def _packed(tensor):
 
 def _launch_config(amp_count):
     if amp_count <= 16:
-        return 16, 1
+        return 16, 1, None
     if amp_count <= 64:
-        return 64, 2
+        return 64, 2, None
     if amp_count <= 256:
-        return 256, 4
-    return 1024, 8
+        return 256, 4, None
+    if amp_count < 4096:
+        return 1024, 8, None
+    if amp_count <= 1048576:
+        return 2048, 4, 1
+    return 2048, 8, None
 
 
 class _TritonExpvalAllZ(torch.autograd.Function):
@@ -97,7 +101,8 @@ class _TritonExpvalAllZ(torch.autograd.Function):
         batch = state.shape[0]
         n_wires = state.ndim - 1
         amp_count = 1 << n_wires
-        block, warps = _launch_config(amp_count)
+        block, warps, stages = _launch_config(amp_count)
+        extra = {"num_stages": stages} if stages is not None else {}
         allocate = torch.zeros if amp_count > block else torch.empty
         out = allocate((batch, n_wires), device=state.device, dtype=torch.float32)
         if batch:
@@ -105,7 +110,7 @@ class _TritonExpvalAllZ(torch.autograd.Function):
             with torch.cuda.device(state.device):
                 _tq_expval_all_z_fwd_kernel[grid](
                     torch.view_as_real(state), out, amp_count, amp_count, n_wires,
-                    BLOCK=block, num_warps=warps,
+                    BLOCK=block, num_warps=warps, **extra,
                 )
         return out
 
@@ -120,13 +125,14 @@ class _TritonExpvalAllZ(torch.autograd.Function):
         if batch:
             n_wires = state.ndim - 1
             amp_count = 1 << n_wires
-            block, warps = _launch_config(amp_count)
+            block, warps, stages = _launch_config(amp_count)
+            extra = {"num_stages": stages} if stages is not None else {}
             grid = (triton.cdiv(amp_count, block), batch)
             with torch.cuda.device(state.device):
                 _tq_expval_all_z_bwd_kernel[grid](
                     torch.view_as_real(state), _packed(grad_out.to(dtype=torch.float32)),
                     torch.view_as_real(grad_state), amp_count, amp_count, n_wires,
-                    BLOCK=block, num_warps=warps,
+                    BLOCK=block, num_warps=warps, **extra,
                 )
         return grad_state
 

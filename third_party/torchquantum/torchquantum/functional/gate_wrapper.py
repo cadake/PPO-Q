@@ -9,6 +9,7 @@ from ..util.utils import pauli_eigs, diag
 from torchpack.utils.logging import logger
 from torchquantum.util import normalize_statevector
 from . import triton_tier2_gates as tier2
+from . import triton_tier3_fusion as tier3
 from .triton_3q_bmm import (
     can_use_triton_complex_bmm,
     can_use_triton_reversible_3q,
@@ -75,20 +76,18 @@ _TIER2_ARITY = {
 }
 
 
-def _try_apply_triton_tier2(q_device, name, wires, params, inverse):
+def _try_apply_triton_tier2(tensor, density, name, wires, params, inverse):
     arity = _TIER2_ARITY.get(name)
     if arity is None or len(wires) != arity or not _use_triton_tier2():
-        return False
+        return None
 
-    density = q_device.device_name == "noisedevice"
-    tensor = q_device.densities if density else q_device.states
     eligible = tier2.can_use_triton_tier2_density if density else tier2.can_use_triton_tier2_state
     if not eligible(tensor, wires):
-        return False
+        return None
 
     if name in ("rx", "ry") or name in tier2.PARAM_DIAG_ARITY:
         if not tier2.can_use_triton_tier2_angle(params, tensor):
-            return False
+            return None
         if name in ("rx", "ry"):
             apply = tier2.triton_apply_rot_1q_density if density else tier2.triton_apply_rot_1q
             result = apply(tensor, params, wires[0], name, inverse)
@@ -96,7 +95,7 @@ def _try_apply_triton_tier2(q_device, name, wires, params, inverse):
             apply = tier2.triton_apply_param_diag_density if density else tier2.triton_apply_param_diag
             result = apply(tensor, params, wires, name, inverse)
     elif params is not None:
-        return False
+        return None
     elif name in tier2.FIXED_DIAG_ARITY:
         apply = tier2.triton_apply_fixed_diag_density if density else tier2.triton_apply_fixed_diag
         result = apply(tensor, wires, name, inverse)
@@ -107,11 +106,7 @@ def _try_apply_triton_tier2(q_device, name, wires, params, inverse):
             apply = tier2.triton_apply_swap_density if density else tier2.triton_apply_swap
         result = apply(tensor, wires, inverse)
 
-    if density:
-        q_device.densities = result
-    else:
-        q_device.states = result
-    return True
+    return result
 
 
 def _bmm_4gemm(ar, ai, br, bi):
@@ -435,125 +430,10 @@ def apply_unitary_bmm(state, mat, wires):
 
 
 def apply_unitary_density_einsum(density, mat, wires):
-    """Apply the unitary to the densitymatrix using torch.einsum method.
-
-    Args:
-        density (torch.Tensor): The densitymatrix.
-        mat (torch.Tensor): The unitary matrix of the operation.
-        wires (int or List[int]): Which qubit the operation is applied to.
-
-    Returns:
-        torch.Tensor: The new statevector.
-    """
-
-    device_wires = wires
-    n_qubit = int((density.dim() - 1) / 2)
-
-    # minus one because of batch
-    total_wires = len(density.shape) - 1
-
-    if len(mat.shape) > 2:
-        is_batch_unitary = True
-        bsz = mat.shape[0]
-        shape_extension = [bsz]
-    else:
-        is_batch_unitary = False
-        shape_extension = []
-
-    """
-    Compute U \rho
-    """
-    mat = mat.view(shape_extension + [2] * len(device_wires) * 2)
-    mat = mat.type(C_DTYPE).to(density.device)
-    if len(mat.shape) > 2:
-        # both matrix and state are in batch mode
-        # matdag is the dagger of mat
-        matdag = torch.conj(mat.permute([0, 2, 1]))
-    else:
-        # matrix no batch, state in batch mode
-        matdag = torch.conj(mat.permute([1, 0]))
-
-    # Tensor indices of the quantum state
-    density_indices = ABC[:total_wires]
-    print("density_indices", density_indices)
-
-    # Indices of the quantum state affected by this operation
-    affected_indices = "".join(ABC_ARRAY[list(device_wires)].tolist())
-    print("affected_indices", affected_indices)
-
-    # All affected indices will be summed over, so we need the same number
-    # of new indices
-    new_indices = ABC[total_wires: total_wires + len(device_wires)]
-    print("new_indices", new_indices)
-
-    # The new indices of the state are given by the old ones with the
-    # affected indices replaced by the new_indices
-    new_density_indices = functools.reduce(
-        lambda old_string, idx_pair: old_string.replace(idx_pair[0], idx_pair[1]),
-        zip(affected_indices, new_indices),
-        density_indices,
-    )
-    print("new_density_indices", new_density_indices)
-
-    # Use the last literal as the indice of batch
-    density_indices = ABC[-1] + density_indices
-    new_density_indices = ABC[-1] + new_density_indices
-    if is_batch_unitary:
-        new_indices = ABC[-1] + new_indices
-
-    # We now put together the indices in the notation numpy einsum
-    # requires
-    einsum_indices = (
-        f"{new_indices}{affected_indices}," f"{density_indices}->{new_density_indices}"
-    )
-    print("einsum_indices", einsum_indices)
-
-    new_density = _complex_einsum(einsum_indices, mat, density)
-
-    r"""
-    Compute U \rho U^\dagger
-    """
-    print("dagger")
-
-    # Tensor indices of the quantum state
-    density_indices = ABC[:total_wires]
-    print("density_indices", density_indices)
-
-    # Indices of the quantum state affected by this operation
-    affected_indices = "".join(
-        ABC_ARRAY[[x + n_qubit for x in list(device_wires)]].tolist()
-    )
-    print("affected_indices", affected_indices)
-
-    # All affected indices will be summed over, so we need the same number
-    # of new indices
-    new_indices = ABC[total_wires: total_wires + len(device_wires)]
-    print("new_indices", new_indices)
-
-    # The new indices of the state are given by the old ones with the
-    # affected indices replaced by the new_indices
-    new_density_indices = functools.reduce(
-        lambda old_string, idx_pair: old_string.replace(idx_pair[0], idx_pair[1]),
-        zip(affected_indices, new_indices),
-        density_indices,
-    )
-    print("new_density_indices", new_density_indices)
-
-    density_indices = ABC[-1] + density_indices
-    new_density_indices = ABC[-1] + new_density_indices
-    if is_batch_unitary:
-        new_indices = ABC[-1] + new_indices
-
-    # We now put together the indices in the notation numpy einsum
-    # requires
-    einsum_indices = (
-        f"{density_indices}," f"{affected_indices}{new_indices}->{new_density_indices}"
-    )
-    print("einsum_indices", einsum_indices)
-
-    new_density = _complex_einsum(einsum_indices, density, matdag)
-
-    return new_density
+    """Compute U rho U^H on the ket and bra axes using the same contraction."""
+    n_qubit = (density.ndim - 1) // 2
+    ket = apply_unitary_einsum(density, mat, wires)
+    return apply_unitary_einsum(ket, mat.conj(), [n_qubit + w for w in wires])
 
 
 def apply_unitary_density_bmm(density, mat, wires):
@@ -619,6 +499,64 @@ def apply_unitary_density_bmm(density, mat, wires):
     return new_density
 
 
+_MATRIX_PARAMS = {"qubitunitary", "qubitunitaryfast", "qubitunitarystrict"}
+
+
+def _format_gate_params(name, params):
+    if params is None:
+        return None
+    if name in _MATRIX_PARAMS:
+        return params.unsqueeze(0) if params.ndim == 2 else params
+    if params.ndim < 2:
+        return params.reshape(-1, 1)
+    return params
+
+
+def _build_gate_matrix(name, mat, params, n_wires, inverse):
+    if callable(mat):
+        params = _format_gate_params(name, params)
+        if n_wires is not None and name in ("multicnot", "multixcnot", "qft"):
+            mat = mat(n_wires)
+        elif n_wires is not None and name == "multirz":
+            mat = mat(params, n_wires)
+        else:
+            mat = mat(params)
+    return mat.conj().transpose(-1, -2) if inverse else mat
+
+
+def _apply_gate_direct_tensor(tensor, is_density, name, mat, method, wires, params,
+                              n_wires, inverse):
+    """Apply one dynamic gate without reading or writing a device buffer."""
+    if name == "_fused_cz_sequence":
+        apply = tier3.triton_apply_cz_sequence_density if is_density else tier3.triton_apply_cz_sequence
+        return apply(tensor, wires)
+    if name == "_fused_cx_sequence":
+        apply = tier2.triton_apply_cx_sequence_density if is_density else tier2.triton_apply_cx_sequence
+        return apply(tensor, wires[::-1] if inverse else wires)
+    if name == "_fused_ry_rz_pair":
+        apply = tier2.triton_apply_ry_rz_pair_density if is_density else tier2.triton_apply_ry_rz_pair
+        return apply(tensor, *params, wires[0], inverse)
+    if method == "bmm":
+        result = _try_apply_triton_tier2(tensor, is_density, name, wires, params, inverse)
+        if result is not None:
+            return result
+        if name in ("toffoli", "cswap") and _get_complex_backend() in ("auto", "triton"):
+            if is_density and can_use_triton_reversible_3q_density(tensor, wires):
+                return triton_apply_reversible_3q_density(tensor, wires, name)
+            if not is_density and can_use_triton_reversible_3q(tensor, wires):
+                return triton_apply_reversible_3q(tensor, wires, name)
+
+    matrix = _build_gate_matrix(name, mat, params, n_wires, inverse)
+    assert np.log2(matrix.shape[-1]) == len(wires)
+    if method == "einsum":
+        apply = apply_unitary_density_einsum if is_density else apply_unitary_einsum
+        return apply(tensor, matrix, wires)
+    if method == "bmm":
+        apply = apply_unitary_density_bmm if is_density else apply_unitary_bmm
+        return apply(tensor, matrix, wires)
+    return tensor
+
+
 def gate_wrapper(
         name,
         mat,
@@ -656,23 +594,8 @@ def gate_wrapper(
         None.
 
     """
-    if params is not None:
-        if not isinstance(params, torch.Tensor):
-            if name in ["qubitunitary", "qubitunitaryfast", "qubitunitarystrict"]:
-                # this is for qubitunitary gate
-                params = torch.tensor(params, dtype=C_DTYPE)
-            else:
-                # this is for directly inputting parameters as a number
-                params = torch.tensor(params, dtype=F_DTYPE)
-
-        if name in ["qubitunitary", "qubitunitaryfast", "qubitunitarystrict"]:
-            params = params.unsqueeze(0) if params.dim() == 2 else params
-        else:
-            if params.dim() == 1:
-                params = params.unsqueeze(-1)
-            elif params.dim() == 0:
-                params = params.unsqueeze(-1).unsqueeze(-1)
-            # params = params.unsqueeze(-1) if params.dim() == 1 else params
+    if params is not None and not isinstance(params, torch.Tensor):
+        params = torch.tensor(params, dtype=C_DTYPE if name in _MATRIX_PARAMS else F_DTYPE)
     wires = [wires] if isinstance(wires, int) else wires
 
     if q_device.record_op:
@@ -695,65 +618,33 @@ def gate_wrapper(
             name=name,
             wires=wires,
             parent_graph=parent_graph,
-            params=params,
+            params=_format_gate_params(name, params),
             n_wires=n_wires,
             inverse=inverse,
         )
-    else:
-        # in dynamic mode, the function is computed instantly
-        if method == "bmm" and _try_apply_triton_tier2(q_device, name, wires, params, inverse):
-            return
-        if (method == "bmm" and name in ("toffoli", "cswap")
-                and _get_complex_backend() in ("auto", "triton")):
-            # Both permutations are their own inverse.
-            if q_device.device_name == "noisedevice":
-                density = q_device.densities
-                if can_use_triton_reversible_3q_density(density, wires):
-                    q_device.densities = triton_apply_reversible_3q_density(density, wires, name)
-                    return
-            elif can_use_triton_reversible_3q(q_device.states, wires):
-                q_device.states = triton_apply_reversible_3q(q_device.states, wires, name)
-                return
+        return
 
-        if isinstance(mat, Callable):
-            if n_wires is None or name in [
-                "qubitunitary",
-                "qubitunitaryfast",
-                "qubitunitarystrict",
-            ]:
-                matrix = mat(params)
-            elif name in ["multicnot", "multixcnot", "qft"]:
-                # this is for gates that can be applied to arbitrary numbers of
-                # qubits but no params, such as multicnot
-                matrix = mat(n_wires)
-            elif name in ["multirz"]:
-                # this is for gates that can be applied to arbitrary numbers of
-                # qubits such as multirz
-                matrix = mat(params, n_wires)
-            else:
-                matrix = mat(params)
+    from . import fusion_opt, memory_opt
 
+    if fusion_opt.try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, inverse):
+        return
+    if memory_opt.try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, inverse):
+        return
+    is_density = q_device.device_name == "noisedevice" or hasattr(q_device, "_get_raw_densities")
+    if is_density and method == "einsum" and memory_opt._device_mode(q_device) == "none":
+        # Milestone 2 validated the matrix but skipped this contraction.
+        method = None
+    if q_device.__dict__.get("_tq_fusion_buf") is not None:
+        # The scheduler has drained every dependency of this gate. Rotations on
+        # disjoint wires can still pair with later gates across this boundary.
+        memory_opt.apply_after_pending_memory(q_device, name, mat, method, wires, params,
+                                              n_wires, inverse)
+        return
+    tensor = q_device.densities if is_density else q_device.states
+    result = _apply_gate_direct_tensor(tensor, is_density, name, mat, method, wires,
+                                       params, n_wires, inverse)
+    if result is not tensor:
+        if is_density:
+            q_device.densities = result
         else:
-            matrix = mat
-
-        if inverse:
-            matrix = matrix.conj()
-            if matrix.dim() == 3:
-                matrix = matrix.permute(0, 2, 1)
-            else:
-                matrix = matrix.permute(1, 0)
-        assert np.log2(matrix.shape[-1]) == len(wires)
-        if q_device.device_name=="noisedevice":
-            density = q_device.densities
-            print(density.shape)
-            if method == "einsum":
-                return
-            elif method == "bmm":
-                q_device.densities = apply_unitary_density_bmm(density, matrix, wires)
-        else:
-            state = q_device.states
-            if method == "einsum":
-                q_device.states = apply_unitary_einsum(state, matrix, wires)
-            elif method == "bmm":
-                q_device.states = apply_unitary_bmm(state, matrix, wires)
-
+            q_device.states = result
