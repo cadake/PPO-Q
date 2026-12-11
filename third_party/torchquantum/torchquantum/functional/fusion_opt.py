@@ -9,19 +9,19 @@ import torch
 from . import memory_opt
 from . import triton_tier2_gates as tier2
 from . import triton_tier3_fusion as tier3
-from .gate_wrapper import _apply_gate_direct_tensor, _get_complex_backend
+from ..backend_config import activate_config, resolve_triton_config
+from .gate_wrapper import _apply_gate_direct_tensor
 from .triton_kernels import is_triton_available
 
 
-def is_triton_fusion_enabled() -> bool:
-    return (_get_complex_backend() in ("auto", "triton")
-            and is_triton_available()
-            and os.environ.get("TQ_TRITON_FUSION", "1").strip().lower()
-            not in ("0", "false", "no", "off"))
+def is_triton_fusion_enabled(q_device=None, config=None) -> bool:
+    cfg = config if config is not None else resolve_triton_config(q_device)
+    return cfg.effective_fusion and is_triton_available()
 
 
 class _SmallTapeBuffer:
-    def __init__(self, device, first_gate):
+    def __init__(self, device, first_gate, config):
+        self.config = config
         self.device_ref = weakref.ref(device)
         self.first_gate = first_gate
         self.grad_enabled = torch.is_grad_enabled()
@@ -34,9 +34,9 @@ class _SmallTapeBuffer:
         need_grad = self.grad_enabled and (
             state.requires_grad or any(p is not None and p.requires_grad for *_, p in self.ops)
         )
-        with torch.inference_mode(self.inference), torch.set_grad_enabled(need_grad):
+        with activate_config(self.config), torch.inference_mode(self.inference), torch.set_grad_enabled(need_grad):
             if len(self.ops) == 1:
-                out = _apply_gate_direct_tensor(state, False, *self.first_gate)
+                out = _apply_gate_direct_tensor(state, False, *self.first_gate, config=self.config)
             else:
                 out = self._apply_tape(state)
             device._set_raw_states(out)
@@ -83,19 +83,21 @@ def _small_op(name, wires, params, inverse, state, n):
 
 
 class _LargeFusionBuffer:
-    def __init__(self, device, mode, tensor):
+    def __init__(self, device, mode, tensor, config):
+        self.config = config
         self.device_ref = weakref.ref(device)
         self.mode = mode
         self.angle_device = tensor.device
         self.grad_enabled = torch.is_grad_enabled()
         self.inference = torch.is_inference_mode_enabled()
         self.pending_1q = {}
+        self.pending_1q_counts = {}
         self.pending_cz = []
         self.pending_cx = []
 
     def _emit(self, name, mat, wires, params=None, inverse=False):
         memory_opt.enqueue_or_apply_fused(self.device_ref(), self.mode, name, mat,
-                                          wires, params, inverse)
+                                          wires, params, inverse, config=self.config)
 
     @staticmethod
     def _signed(param, inverse):
@@ -104,6 +106,7 @@ class _LargeFusionBuffer:
         return param
 
     def _flush_wire(self, wire):
+        self.pending_1q_counts.pop(wire, None)
         gates = self.pending_1q.pop(wire, ())
         if len(gates) == 2:
             angles = tuple(self._signed(p, inv) for _, p, inv, _ in gates)
@@ -124,7 +127,7 @@ class _LargeFusionBuffer:
             self._flush_wire(wire)
 
     def __call__(self):
-        with torch.inference_mode(self.inference), torch.set_grad_enabled(self.grad_enabled):
+        with activate_config(self.config), torch.inference_mode(self.inference), torch.set_grad_enabled(self.grad_enabled):
             self.barrier(tuple(self.pending_1q))
 
     def append(self, name, wires, params, inverse, mat):
@@ -138,6 +141,9 @@ class _LargeFusionBuffer:
             for wire in wires:
                 self._flush_wire(wire)
             pairs.append(tuple(wires))
+            if self.config.max_fusion_gates is not None and len(pairs) >= self.config.max_fusion_gates:
+                sequence = "_fused_cz_sequence" if name == "cz" else "_fused_cx_sequence"
+                self._flush_sequence(sequence, pairs)
             return
 
         # A later rotation must never be emitted ahead of an earlier entangler.
@@ -155,13 +161,18 @@ class _LargeFusionBuffer:
             gates[-1] = (name, params, False, mat)
         else:
             gates.append((name, params, inverse, mat))
+        count = self.pending_1q_counts.get(wire, 0) + 1
+        self.pending_1q_counts[wire] = count
+        if self.config.max_fusion_gates is not None and count >= self.config.max_fusion_gates:
+            self._flush_wire(wire)
 
 
-def try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, inverse) -> bool:
+def try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, inverse, config=None) -> bool:
     if getattr(q_device, "_tq_flushing", True):
         return False
     buf = q_device._tq_fusion_buf
-    if not is_triton_fusion_enabled():
+    cfg = config if config is not None else resolve_triton_config(q_device)
+    if not is_triton_fusion_enabled(q_device, cfg):
         if buf is not None:
             q_device.flush_pending()
         return False
@@ -172,9 +183,9 @@ def try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, invers
     small_limit = min(8, int(os.environ.get("TQ_FUSION_SMALL_MAX_WIRES", "8")))
     small = not density and 1 <= n <= small_limit
     blocked = small and q_device.__dict__.get("_tq_checkpoint_block")
-    mode = memory_opt._device_mode(q_device)
+    mode = memory_opt._device_mode(q_device, cfg)
     if buf is not None and (
-        buf.grad_enabled != torch.is_grad_enabled()
+        buf.config != cfg or buf.grad_enabled != torch.is_grad_enabled()
         or buf.inference != torch.is_inference_mode_enabled()
         or small != isinstance(buf, _SmallTapeBuffer)
         or (isinstance(buf, _LargeFusionBuffer) and mode != buf.mode)
@@ -198,9 +209,11 @@ def try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, invers
         if buf is None:
             q_device._flush_pending_memory()
             first = (name, mat, method, tuple(wires), params, n_wires, inverse)
-            buf = _SmallTapeBuffer(q_device, first)
+            buf = _SmallTapeBuffer(q_device, first, cfg)
             q_device.__dict__["_tq_fusion_buf"] = buf
         buf.ops.append(op)
+        if cfg.max_fusion_gates is not None and len(buf.ops) >= cfg.max_fusion_gates:
+            q_device.flush_pending()
         return True
 
     eligible = ((name in ("ry", "rz") and len(wires) == 1
@@ -213,9 +226,11 @@ def try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, invers
         eligible = eligible and supports(state, wires)
     if eligible:
         if buf is None:
-            buf = _LargeFusionBuffer(q_device, mode, state)
+            buf = _LargeFusionBuffer(q_device, mode, state, cfg)
             q_device.__dict__["_tq_fusion_buf"] = buf
         buf.append(name, wires, params, inverse, mat)
+        if not (buf.pending_1q or buf.pending_cz or buf.pending_cx):
+            q_device.__dict__["_tq_fusion_buf"] = None
         return True
     if buf is not None:
         buf.barrier(wires)

@@ -26,6 +26,7 @@ import torch
 import torch.nn as nn
 import numpy as np
 
+from ..backend_config import _UNSET, TritonConfig, _set_instance_config, resolve_triton_config
 from torchquantum.macro import C_DTYPE
 from torchquantum.functional import func_name_dict, func_name_dict_collect
 
@@ -42,6 +43,19 @@ class _PendingStateDevice(nn.Module):
         self.__dict__["_tq_fusion_buf"] = None
         self.__dict__["_tq_pending_flush"] = None
         self.__dict__["_tq_flushing"] = False
+
+        self.__dict__["_tq_triton_overrides"] = None
+
+    def set_triton_config(self, *, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None) -> TritonConfig:
+        self.flush_pending()
+        return _set_instance_config(self, triton_level, fusion, max_fusion_gates, memory_mode)
+
+    def reset_triton_config(self) -> None:
+        self.flush_pending()
+        self.__dict__["_tq_triton_overrides"] = None
+
+    def get_triton_config(self) -> TritonConfig:
+        return resolve_triton_config(self)
 
     @property
     def has_pending(self):
@@ -94,6 +108,7 @@ class QuantumDevice(_PendingStateDevice):
         bsz: int = 1,
         device: Union[torch.device, str] = "cpu",
         record_op: bool = False,
+        *, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None,
     ):
         """A quantum device that contains the quantum state vector.
         Args:
@@ -105,6 +120,10 @@ class QuantumDevice(_PendingStateDevice):
                 they can be used to construct a static computation graph
         """
         super().__init__()
+        if (triton_level is not None or fusion is not None
+                or max_fusion_gates is not _UNSET or memory_mode is not None):
+            self.set_triton_config(triton_level=triton_level, fusion=fusion,
+                                   max_fusion_gates=max_fusion_gates, memory_mode=memory_mode)
         # number of qubits
         # the states are represented in a multi-dimension tensor
         # from left to right: qubit 0 to n

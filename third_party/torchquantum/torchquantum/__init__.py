@@ -26,6 +26,7 @@ __version__ = "0.1.8"
 __author__ = "TorchQuantum Authors"
 
 from .macro import *
+from .backend_config import TritonConfig, get_triton_config, reset_triton_config, set_triton_config, triton_config
 from importlib import import_module as _import_module
 from . import functional
 from .functional.memory_opt import _reset, checkpoint_block, flush_device, get_memory_mode

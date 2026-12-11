@@ -25,6 +25,7 @@ SOFTWARE.
 import torch.nn as nn
 import torchquantum as tq
 
+from ..backend_config import _UNSET, TritonConfig, _set_instance_config, resolve_triton_config, triton_config
 from abc import ABCMeta
 from typing import Iterable
 
@@ -33,6 +34,9 @@ __all__ = [
     "QuantumModuleList",
     "QuantumModuleDict",
 ]
+
+
+_NN_MODULE_CALL = nn.Module.__call__
 
 
 class QuantumModule(nn.Module):
@@ -62,7 +66,9 @@ class QuantumModule(nn.Module):
             Create a QuantumModule from the operation history.
     """
     
-    def __init__(self) -> None:
+    _tq_triton_overrides = None
+
+    def __init__(self, *, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None) -> None:
         """Initialize the QuantumModule.
         
         Returns:
@@ -73,6 +79,10 @@ class QuantumModule(nn.Module):
         """
         
         super().__init__()
+        if (triton_level is not None or fusion is not None
+                or max_fusion_gates is not _UNSET or memory_mode is not None):
+            self.set_triton_config(triton_level=triton_level, fusion=fusion,
+                                   max_fusion_gates=max_fusion_gates, memory_mode=memory_mode)
         self.static_mode = False
         self.graph = None
         self.parent_graph = None
@@ -89,6 +99,22 @@ class QuantumModule(nn.Module):
         self.noise_model_tq = None
         self.Operator_list = None
     
+    def set_triton_config(self, *, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None) -> TritonConfig:
+        return _set_instance_config(self, triton_level, fusion, max_fusion_gates, memory_mode)
+
+    def reset_triton_config(self) -> None:
+        self.__dict__["_tq_triton_overrides"] = None
+
+    def get_triton_config(self) -> TritonConfig:
+        return resolve_triton_config(self)
+
+    def __call__(self, *args, **kwargs):
+        overrides = self._tq_triton_overrides
+        if overrides is None:
+            return _NN_MODULE_CALL(self, *args, **kwargs)
+        with triton_config(**overrides):
+            return _NN_MODULE_CALL(self, *args, **kwargs)
+
     def load_op_history(self, op_history):
         """Load the operation history.
         
@@ -345,9 +371,9 @@ class QuantumModule(nn.Module):
         qdev.reset_identity_states()
     
         if x is None:
-            self.forward(qdev)
+            self(qdev)
         else:
-            self.forward(qdev, x)
+            self(qdev, x)
         
         unitary = qdev.get_states_1d().T
 

@@ -1,4 +1,4 @@
-import os
+from ..backend_config import resolve_triton_config
 import random
 
 import torch
@@ -284,8 +284,7 @@ def expval_joint_analytical(
 
 def _should_use_triton_expval_all_z(qdev, wires, observables):
     return (
-        os.environ.get("TQ_COMPLEX_BACKEND", "auto").strip().lower() in ("auto", "triton")
-        and os.environ.get("TQ_TRITON_TIER2", "1").strip().lower() not in ("0", "false", "no", "off")
+        resolve_triton_config(qdev).uses_specialized_gates
         and can_use_triton_expval_all_z(qdev.states)
         and qdev.states.ndim == qdev.n_wires + 1
         and 0 < len(wires) == len(observables)

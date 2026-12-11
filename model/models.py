@@ -398,8 +398,10 @@ class PQCLayer(tq.QuantumModule):
         use_quafu=False,
         use_quafu_simulator=True,
         quantum_device="Dongling",
+        *, triton_level=None, fusion=None, max_fusion_gates=tq.backend_config._UNSET, memory_mode=None,
     ) -> None:
-        super().__init__()
+        super().__init__(triton_level=triton_level, fusion=fusion,
+                         max_fusion_gates=max_fusion_gates, memory_mode=memory_mode)
         self.n_wires = n_wires
         self.n_blocks = n_blocks
         self.H_layer = H2All(n_wires)

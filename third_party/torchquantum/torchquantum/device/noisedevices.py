@@ -28,6 +28,7 @@ import numpy as np
 from torchquantum.macro import C_DTYPE
 from torchquantum.functional import func_name_dict, func_name_dict_collect
 from typing import Union
+from ..backend_config import _UNSET
 from .devices import _PendingStateDevice
 
 __all__ = ["NoiseDevice"]
@@ -43,6 +44,7 @@ class NoiseDevice(_PendingStateDevice):
         bsz: int = 1,
         device: Union[torch.device, str] = "cpu",
         record_op: bool = False,
+        *, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None,
     ):
         """A quantum device that support the density matrix simulation
         Args:
@@ -54,6 +56,10 @@ class NoiseDevice(_PendingStateDevice):
                 they can be used to construct a static computation graph
         """
         super().__init__()
+        if (triton_level is not None or fusion is not None
+                or max_fusion_gates is not _UNSET or memory_mode is not None):
+            self.set_triton_config(triton_level=triton_level, fusion=fusion,
+                                   max_fusion_gates=max_fusion_gates, memory_mode=memory_mode)
         # number of qubits
         # the states are represented in a multi-dimension tensor
         # from left to right: qubit 0 to n

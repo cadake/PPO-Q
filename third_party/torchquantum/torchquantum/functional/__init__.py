@@ -22,6 +22,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 
+from .triton_gate_registry import (
+    TritonGateSpec, get_triton_gate_spec, list_triton_gates, register_triton_gate,
+    try_apply_registered_triton_gate, try_registered_bwd_direct, unregister_triton_gate,
+)
 from .gate_wrapper import gate_wrapper, apply_unitary_einsum, apply_unitary_bmm
 from .hadamard import hadamard, shadamard, _hadamard_mat_dict, h, ch, sh, chadamard
 from .rx import rx, rxx, crx, xx, _rx_mat_dict, rx_matrix, rxx_matrix, crx_matrix

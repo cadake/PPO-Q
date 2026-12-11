@@ -1,5 +1,5 @@
 import functools
-import os
+from contextlib import nullcontext
 import torch
 import numpy as np
 
@@ -8,14 +8,12 @@ from ..macro import C_DTYPE, F_DTYPE, ABC, ABC_ARRAY, INV_SQRT2
 from ..util.utils import pauli_eigs, diag
 from torchpack.utils.logging import logger
 from torchquantum.util import normalize_statevector
+from ..backend_config import activate_config, resolve_fallback_complex_backend, resolve_triton_config
+from .triton_gate_registry import try_apply_registered_triton_gate
 from . import triton_tier2_gates as tier2
 from . import triton_tier3_fusion as tier3
 from .triton_3q_bmm import (
     can_use_triton_complex_bmm,
-    can_use_triton_reversible_3q,
-    can_use_triton_reversible_3q_density,
-    triton_apply_reversible_3q,
-    triton_apply_reversible_3q_density,
     triton_complex_bmm,
 )
 from .triton_kernels import (
@@ -27,8 +25,7 @@ from .triton_kernels import (
 
 
 def _should_use_triton(tensor: torch.Tensor, wires) -> bool:
-    backend = _get_complex_backend()
-    if backend not in ("auto", "triton"):
+    if not resolve_triton_config().uses_triton:
         return False
     if not is_triton_available():
         return False
@@ -46,67 +43,6 @@ if TYPE_CHECKING:
     from torchquantum.device import QuantumDevice, NoiseDevice
 else:
     QuantumDevice = None
-
-
-def _get_complex_backend() -> str:
-    """Resolve complex gate backend from TQ_COMPLEX_BACKEND env var.
-
-    Supported values:
-      - 'auto' (default): use 'triton' if available on CUDA/PPU else 'autograd_4gemm'
-      - 'triton': fused gate and BMM kernels when supported, with autograd_4gemm fallback
-      - 'autograd_4gemm': Tier 0.2 Custom Autograd 4-GEMM real decomposition
-      - 'autograd_3gemm': Tier 0.2 Custom Autograd Gauss 3-GEMM real decomposition
-      - 'naive': Phase 1 baseline naive autograd real decomposition
-      - 'native': PyTorch native complex bmm/einsum (CPU reference / NVIDIA CUDA)
-    """
-    return os.environ.get("TQ_COMPLEX_BACKEND", "auto").strip().lower()
-
-
-def _use_triton_tier2() -> bool:
-    return (
-        _get_complex_backend() in ("auto", "triton")
-        and os.environ.get("TQ_TRITON_TIER2", "1").strip().lower()
-        not in ("0", "false", "no", "off")
-    )
-
-
-_TIER2_ARITY = {
-    "rx": 1, "ry": 1, "cnot": 2, "swap": 2,
-    **tier2.PARAM_DIAG_ARITY, **tier2.FIXED_DIAG_ARITY,
-}
-
-
-def _try_apply_triton_tier2(tensor, density, name, wires, params, inverse):
-    arity = _TIER2_ARITY.get(name)
-    if arity is None or len(wires) != arity or not _use_triton_tier2():
-        return None
-
-    eligible = tier2.can_use_triton_tier2_density if density else tier2.can_use_triton_tier2_state
-    if not eligible(tensor, wires):
-        return None
-
-    if name in ("rx", "ry") or name in tier2.PARAM_DIAG_ARITY:
-        if not tier2.can_use_triton_tier2_angle(params, tensor):
-            return None
-        if name in ("rx", "ry"):
-            apply = tier2.triton_apply_rot_1q_density if density else tier2.triton_apply_rot_1q
-            result = apply(tensor, params, wires[0], name, inverse)
-        else:
-            apply = tier2.triton_apply_param_diag_density if density else tier2.triton_apply_param_diag
-            result = apply(tensor, params, wires, name, inverse)
-    elif params is not None:
-        return None
-    elif name in tier2.FIXED_DIAG_ARITY:
-        apply = tier2.triton_apply_fixed_diag_density if density else tier2.triton_apply_fixed_diag
-        result = apply(tensor, wires, name, inverse)
-    else:
-        if name == "cnot":
-            apply = tier2.triton_apply_cnot_density if density else tier2.triton_apply_cnot
-        else:
-            apply = tier2.triton_apply_swap_density if density else tier2.triton_apply_swap
-        result = apply(tensor, wires, inverse)
-
-    return result
 
 
 def _bmm_4gemm(ar, ai, br, bi):
@@ -267,7 +203,9 @@ def _complex_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Multiply batched operands using the selected complex backend."""
     if not (a.is_complex() or b.is_complex()):
         return a.bmm(b)
-    backend = _get_complex_backend()
+    if resolve_triton_config().uses_triton and can_use_triton_complex_bmm(a, b):
+        return triton_complex_bmm(a, b)
+    backend = resolve_fallback_complex_backend()
     if backend == "native":
         return a.bmm(b)
     if backend == "naive":
@@ -276,8 +214,6 @@ def _complex_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         real = torch.bmm(ar, br) - torch.bmm(ai, bi)
         imag = torch.bmm(ar, bi) + torch.bmm(ai, br)
         return torch.complex(real, imag)
-    if backend in ("auto", "triton") and can_use_triton_complex_bmm(a, b):
-        return triton_complex_bmm(a, b)
     use_3gemm = backend == "autograd_3gemm"
     return _ComplexBmmAutograd.apply(a, b, use_3gemm)
 
@@ -286,7 +222,7 @@ def _complex_einsum(eq: str, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Complex einsum supporting native, naive, autograd_4gemm, and autograd_3gemm."""
     if not (a.is_complex() or b.is_complex()):
         return torch.einsum(eq, a, b)
-    backend = _get_complex_backend()
+    backend = resolve_fallback_complex_backend()
     if backend == "native":
         return torch.einsum(eq, a, b)
     if backend == "naive":
@@ -525,36 +461,33 @@ def _build_gate_matrix(name, mat, params, n_wires, inverse):
 
 
 def _apply_gate_direct_tensor(tensor, is_density, name, mat, method, wires, params,
-                              n_wires, inverse):
+                              n_wires, inverse, config=None):
     """Apply one dynamic gate without reading or writing a device buffer."""
-    if name == "_fused_cz_sequence":
-        apply = tier3.triton_apply_cz_sequence_density if is_density else tier3.triton_apply_cz_sequence
-        return apply(tensor, wires)
-    if name == "_fused_cx_sequence":
-        apply = tier2.triton_apply_cx_sequence_density if is_density else tier2.triton_apply_cx_sequence
-        return apply(tensor, wires[::-1] if inverse else wires)
-    if name == "_fused_ry_rz_pair":
-        apply = tier2.triton_apply_ry_rz_pair_density if is_density else tier2.triton_apply_ry_rz_pair
-        return apply(tensor, *params, wires[0], inverse)
-    if method == "bmm":
-        result = _try_apply_triton_tier2(tensor, is_density, name, wires, params, inverse)
-        if result is not None:
-            return result
-        if name in ("toffoli", "cswap") and _get_complex_backend() in ("auto", "triton"):
-            if is_density and can_use_triton_reversible_3q_density(tensor, wires):
-                return triton_apply_reversible_3q_density(tensor, wires, name)
-            if not is_density and can_use_triton_reversible_3q(tensor, wires):
-                return triton_apply_reversible_3q(tensor, wires, name)
+    cfg = config if config is not None else resolve_triton_config()
+    with activate_config(cfg) if config is not None else nullcontext():
+        if name == "_fused_cz_sequence":
+            apply = tier3.triton_apply_cz_sequence_density if is_density else tier3.triton_apply_cz_sequence
+            return apply(tensor, wires)
+        if name == "_fused_cx_sequence":
+            apply = tier2.triton_apply_cx_sequence_density if is_density else tier2.triton_apply_cx_sequence
+            return apply(tensor, wires[::-1] if inverse else wires)
+        if name == "_fused_ry_rz_pair":
+            apply = tier2.triton_apply_ry_rz_pair_density if is_density else tier2.triton_apply_ry_rz_pair
+            return apply(tensor, *params, wires[0], inverse)
+        if method == "bmm" and cfg.uses_specialized_gates and is_triton_available():
+            result = try_apply_registered_triton_gate(tensor, is_density, name, wires, params, inverse)
+            if result is not None:
+                return result
 
-    matrix = _build_gate_matrix(name, mat, params, n_wires, inverse)
-    assert np.log2(matrix.shape[-1]) == len(wires)
-    if method == "einsum":
-        apply = apply_unitary_density_einsum if is_density else apply_unitary_einsum
-        return apply(tensor, matrix, wires)
-    if method == "bmm":
-        apply = apply_unitary_density_bmm if is_density else apply_unitary_bmm
-        return apply(tensor, matrix, wires)
-    return tensor
+        matrix = _build_gate_matrix(name, mat, params, n_wires, inverse)
+        assert np.log2(matrix.shape[-1]) == len(wires)
+        if method == "einsum":
+            apply = apply_unitary_density_einsum if is_density else apply_unitary_einsum
+            return apply(tensor, matrix, wires)
+        if method == "bmm":
+            apply = apply_unitary_density_bmm if is_density else apply_unitary_bmm
+            return apply(tensor, matrix, wires)
+        return tensor
 
 
 def gate_wrapper(
@@ -626,23 +559,24 @@ def gate_wrapper(
 
     from . import fusion_opt, memory_opt
 
-    if fusion_opt.try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, inverse):
+    cfg = resolve_triton_config(q_device)
+    if fusion_opt.try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, inverse, config=cfg):
         return
-    if memory_opt.try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, inverse):
+    if memory_opt.try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, inverse, config=cfg):
         return
     is_density = q_device.device_name == "noisedevice" or hasattr(q_device, "_get_raw_densities")
-    if is_density and method == "einsum" and memory_opt._device_mode(q_device) == "none":
+    if is_density and method == "einsum" and memory_opt._device_mode(q_device, cfg) == "none":
         # Milestone 2 validated the matrix but skipped this contraction.
         method = None
     if q_device.__dict__.get("_tq_fusion_buf") is not None:
         # The scheduler has drained every dependency of this gate. Rotations on
         # disjoint wires can still pair with later gates across this boundary.
         memory_opt.apply_after_pending_memory(q_device, name, mat, method, wires, params,
-                                              n_wires, inverse)
+                                              n_wires, inverse, config=cfg)
         return
     tensor = q_device.densities if is_density else q_device.states
     result = _apply_gate_direct_tensor(tensor, is_density, name, mat, method, wires,
-                                       params, n_wires, inverse)
+                                       params, n_wires, inverse, config=cfg)
     if result is not tensor:
         if is_density:
             q_device.densities = result
