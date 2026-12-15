@@ -1,22 +1,30 @@
 import argparse
+from dataclasses import dataclass
 
-import torch
 import numpy as np
+import yaml
+
 if not hasattr(np, "float_"):
     np.float_ = np.float64
 import gymnasium as gym
 
+
+# Keep Gym's spawned worker processes lightweight: only model initialization
+# needs PyTorch. Importing it at module level loads the runtime in every worker.
 def orthogonal_init(layer, gain=np.sqrt(2), bias_const=0.0):
+    import torch
     torch.nn.init.orthogonal_(layer.weight, gain)
     torch.nn.init.constant_(layer.bias, bias_const)
     return layer
 
 def xavier_init(layer):
+    import torch
     torch.nn.init.xavier_uniform_(layer.weight)
     torch.nn.init.constant_(layer.bias, 0.0)
     return layer
 
 def ones_init(layer):
+    import torch
     torch.nn.init.ones_(layer.weight)
     torch.nn.init.constant_(layer.bias, 0.0)
     return layer
@@ -110,15 +118,40 @@ def make_env(args, seed, is_continuous=False):
     return thunk
 
 
-def gen_seeds(args):
-    a = args.seed
-    seeds = []
-    for _ in range(args.num_envs):
-        seeds.append(a)
-        a = a + 1
-    return seeds
+@dataclass(frozen=True)
+class TrainingLayout:
+    """YAML sizes stay global. Only these derived sizes are rank-local."""
+    num_envs: int
+    batch_size: int
+    mini_batch_size: int
+    iterations: int
 
-import yaml
+    @classmethod
+    def from_args(cls, args, world_size):
+        if min(world_size, args.num_envs, args.n_steps, args.mini_batch_size, args.K_epochs) < 1:
+            raise ValueError("World size, environment count, steps, mini-batch and epochs must be positive")
+        if args.batch_size != args.num_envs * args.n_steps:
+            raise ValueError("batch_size must equal num_envs * n_steps")
+        if args.num_envs % world_size or args.mini_batch_size % world_size:
+            raise ValueError("num_envs and mini_batch_size must be divisible by WORLD_SIZE")
+        if world_size > 1 and (args.normalize_state or args.normalize_reward):
+            raise ValueError("Distributed state/reward normalization is unsupported. "
+                             "Use a single process for this preset.")
+        if args.max_train_steps < args.batch_size:
+            raise ValueError("max_train_steps must cover at least one full global rollout")
+        if args.mini_batch_size == 1 or args.batch_size % args.mini_batch_size == 1:
+            raise ValueError("Each global mini-batch needs at least two samples for advantage normalization")
+        return cls(args.num_envs // world_size, args.batch_size // world_size,
+                   args.mini_batch_size // world_size, args.max_train_steps // args.batch_size)
+
+
+def gen_seeds(args, rank=0, world_size=1):
+    if not 0 <= rank < world_size or args.num_envs % world_size:
+        raise ValueError("Invalid rank or uneven environment split")
+    count = args.num_envs // world_size
+    start = args.seed + rank * count
+    return list(range(start, start + count))
+
 
 def load_config_from_yaml(yaml_file):
     with open(yaml_file, 'r') as file:

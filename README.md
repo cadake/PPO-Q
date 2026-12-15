@@ -19,6 +19,75 @@ python main.py <config_file_name>
 
 - Replace `<config_file_name>` with the desired environment from the `./config` directory or create a custom configuration of your own.
 
+### Single-node distributed PPO
+
+Run from the project root. The ordinary Python command still trains on one
+device. For data parallelism use one torchrun worker per accelerator. Pick
+available physical cards before launching. The workers split that list and
+each may report logical device `cuda:0`.
+
+```bash
+# Single accelerator
+CUDA_VISIBLE_DEVICES=0 python main.py CartPole
+
+# Two accelerators, one shared policy
+CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 main.py CartPole
+CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 main.py 'LunarLander(C)'
+
+# Two complete CartPole rollouts for a quick integration check
+CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 main.py CartPole \
+    --max-train-steps 512 --seed 42 --output-dir bench_results/smoke
+```
+
+Use `python -m torch.distributed.run` in place of `torchrun` to select the
+current Python environment. CUDA and PCCL-compatible PPU use the NCCL interface.
+`PPOQ_DEVICE=cpu` selects Gloo. The default remains CUDA when available,
+otherwise CPU. For the PPU fusion comparison set `TQ_COMPLEX_BACKEND=triton`,
+`TQ_TRITON_TIER2=1`, `TQ_TRITON_FUSION=1` and `TQ_MEMORY_MODE=none` for
+both runs. Fusion is optional and off by default.
+
+All YAML sizes are global except `n_steps`, which counts steps per environment.
+Only complete rollouts fit in the interaction budget. Each mini-batch updates
+both networks once, including a shorter final mini-batch when present.
+
+| Preset | Global environments | Global rollout | Global mini-batch | Epochs | Environments / worker at 2 ranks | Updates / rollout |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CartPole | 8 | 256 | 256 | 20 | 4 | 20 |
+| LunarLander(C) | 16 | 16384 | 64 | 4 | 8 | 1024 |
+
+- Both `num_envs` and `mini_batch_size` must divide evenly among workers. Each
+  global mini-batch needs at least two samples for its sample standard deviation.
+- DDP supports presets with observation and reward normalization disabled.
+  Presets using running normalization still run in single-process mode.
+- Workers own independent environments and compute GAE locally. Full-rollout
+  updates share only advantages for normalization. For multiple mini-batches,
+  workers gather the detached rollout fields once, apply the same global
+  permutation per epoch, then train on disjoint slices of each mini-batch.
+  This replicates the compact rollout data. Each sample's quantum state stays
+  on one device. DDP averages gradients before clipping and Adam.
+- Rank zero writes TensorBoard events, `PPO_actor.pt`, `PPO_critic.pt` and
+  `training.json`. The last file includes global steps, updates, throughput,
+  peak allocated memory per worker and the final replica difference. Existing
+  `eval_gif.py` accepts the saved weights. Different worker counts change
+  sampling streams, so training curves can differ for a fixed base seed.
+
+#### Correctness and timing
+
+```bash
+python test_distributed.py --cpu-pair
+CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 test_distributed.py
+CUDA_VISIBLE_DEVICES=0 python bench_distributed.py CartPole --warmup 1 --iterations 5
+CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 bench_distributed.py CartPole --warmup 1 --iterations 5
+```
+
+The CPU pair test uses two local Gloo processes and requires no GPUs.
+The benchmark records synchronized phase timings in `bench_results/`. PPO
+update time includes forward, backward and optimizer work. Backward includes
+DDP. The standalone all-reduce probe measures a separate gradient-sized buffer.
+For end-to-end comparisons use `main.py`, whose training loop avoids the
+benchmark's per-phase synchronization. The timer excludes process startup,
+environment creation and checkpoint I/O.
+
 #### Description of Configuration Parameters
 
 | Parameter         | Description                                                  | Example Value    |

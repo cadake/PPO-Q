@@ -36,6 +36,17 @@ from model.utils import (
 logger = logging.getLogger(__name__)
 
 
+class ActorCritic(nn.Module):
+    """One DDP forward covers both losses, including continuous policy parameters."""
+    def __init__(self, actor, critic):
+        super().__init__()
+        self.actor = actor
+        self.critic = critic
+
+    def forward(self, state):
+        return self.actor(state), self.critic(state)
+
+
 class DiscreteActor(nn.Module):
     def __init__(
         self,
