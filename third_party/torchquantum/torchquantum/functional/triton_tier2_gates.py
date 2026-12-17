@@ -10,7 +10,7 @@ from .triton_kernels import _check_wires, _packed, is_triton_available, triton
 if triton is not None:
     import triton.language as tl
 
-    from .triton_kernels import _pair_indices
+    from .triton_kernels import _group_indices, _pair_indices
 
     _ROT_ARGS = ["pair_count", "state_batch_stride", "param_batch_stride", "bit_pos"]
     _ROT2_ARGS = ["pair_count", "state_batch_stride", "param_batch_stride", "bp0", "bp1"]
@@ -100,13 +100,41 @@ if triton is not None:
             x = _load_pair(state, i, j, valid)
             _accumulate(grad_theta, _generator_grad(dx, x, AXIS), angle_sign, IS_BATCH_PARAM)
 
+    @triton.jit
+    def _load_packed_pair(ptr, i, j, valid, ADJACENT: tl.constexpr):
+        # Pack both complex amplitudes when the target is the low bit.
+        if ADJACENT:
+            offsets = ptr + 2 * i[:, None] + tl.arange(0, 4)[None, :]
+            x = tl.load(offsets, valid[:, None], other=0.0)
+            re, im = tl.split(tl.reshape(x, (i.shape[0], 2, 2)))
+            ar, br = tl.split(re)
+            ai, bi = tl.split(im)
+            return ar, ai, br, bi
+        lane = tl.arange(0, 2)[None, :]
+        a = tl.load(ptr + 2 * i[:, None] + lane, valid[:, None], other=0.0)
+        b = tl.load(ptr + 2 * j[:, None] + lane, valid[:, None], other=0.0)
+        ar, ai = tl.split(a)
+        br, bi = tl.split(b)
+        return ar, ai, br, bi
+
+    @triton.jit
+    def _store_packed_pair(ptr, i, j, valid, y, ADJACENT: tl.constexpr):
+        if ADJACENT:
+            offsets = ptr + 2 * i[:, None] + tl.arange(0, 4)[None, :]
+            x = tl.join(tl.join(y[0], y[2]), tl.join(y[1], y[3]))
+            tl.store(offsets, tl.reshape(x, (i.shape[0], 4)), valid[:, None])
+            return
+        lane = tl.arange(0, 2)[None, :]
+        tl.store(ptr + 2 * i[:, None] + lane, tl.join(y[0], y[1]), valid[:, None])
+        tl.store(ptr + 2 * j[:, None] + lane, tl.join(y[2], y[3]), valid[:, None])
+
     @triton.jit(do_not_specialize=["pair_count", "state_batch_stride", "bit_pos"])
     def _tq_fixed_1q_kernel(state, out, pair_count, state_batch_stride, bit_pos,
-                            OP: tl.constexpr, BLOCK: tl.constexpr):
+                            OP: tl.constexpr, ADJACENT: tl.constexpr, BLOCK: tl.constexpr):
         pair = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         valid = pair < pair_count
         i, j = _pair_indices(pair, state_batch_stride, bit_pos)
-        ar, ai, br, bi = _load_pair(state, i, j, valid)
+        ar, ai, br, bi = _load_packed_pair(state, i, j, valid, ADJACENT)
         if OP == "hadamard":
             k = 0.7071067811865476
             y = ((ar + br) * k, (ai + bi) * k, (ar - br) * k, (ai - bi) * k)
@@ -121,38 +149,59 @@ if triton is not None:
             k = 0.5 if OP == "sx" else -0.5
             dr, di = (ar - br) * k, (ai - bi) * k
             y = (sr - di, si + dr, sr + di, si - dr)
-        _store_pair(out, i, j, valid, y)
+        _store_packed_pair(out, i, j, valid, y, ADJACENT)
 
     @triton.jit(do_not_specialize=_ROT2_ARGS)
     def _tq_rot_2q_kernel(src, dst, theta, state, grad_theta, pair_count, state_batch_stride,
                           param_batch_stride, bp0, bp1, angle_sign, OP: tl.constexpr,
-                          BACKWARD: tl.constexpr, STORE_STATE: tl.constexpr,
-                          IS_BATCH_PARAM: tl.constexpr, BLOCK: tl.constexpr):
+                          GROUPED: tl.constexpr, ADJACENT: tl.constexpr, BACKWARD: tl.constexpr,
+                          STORE_STATE: tl.constexpr, IS_BATCH_PARAM: tl.constexpr,
+                          BLOCK: tl.constexpr):
         pair = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         valid = pair < pair_count
-        i, j = _pair_indices(pair, state_batch_stride, bp1)
-        first = (i & (1 << bp0)) != 0
-        if OP == "rxx" or OP == "ryy":
-            # Pair 00 with 11 and 10 with 01. Each amplitude is visited once.
-            j = j ^ (1 << bp0)
         c, s = _half_trig(theta, param_batch_stride, angle_sign)
-        if OP == "crx" or OP == "cry":
-            coeff = tl.where(first, 1.0, 0.0)
-            c = tl.where(first, c, 1.0)
-        elif OP == "ryy":
-            coeff = tl.where(first, 1.0, -1.0)
-        elif OP == "rzx":
-            coeff = tl.where(first, -1.0, 1.0)
-        else:
-            coeff = 1.0
-        axis: tl.constexpr = 1 if OP == "cry" else 0
-        x = _load_pair(src, i, j, valid)
-        y = _rotate(x, c, coeff * (-s if BACKWARD else s), axis)
-        if STORE_STATE:
-            _store_pair(dst, i, j, valid, y)
         if BACKWARD:
-            saved = _load_pair(state, i, j, valid)
+            s = -s
+        axis: tl.constexpr = 1 if OP == "cry" else 0
+        controlled: tl.constexpr = OP == "crx" or OP == "cry"
+        if GROUPED:
+            # Rotate (00, 01) and (10, 11), swapping the partners for XX and YY.
+            i0, j0, i, j = _group_indices(pair, state_batch_stride, bp0, bp1,
+                                           tl.minimum(bp0, bp1), tl.maximum(bp0, bp1))
+            if OP == "rxx" or OP == "ryy":
+                j0, j = j, j0
+            sign: tl.constexpr = -1 if OP == "ryy" else 1
+            if not controlled or STORE_STATE:
+                y0 = _load_packed_pair(src, i0, j0, valid, False)
+                if not controlled:
+                    y0 = _rotate(y0, c, sign * s, axis)
+                if STORE_STATE:
+                    _store_packed_pair(dst, i0, j0, valid, y0, False)
+            coeff = -1.0 if OP == "rzx" else 1.0
+        else:
+            i, j = _pair_indices(pair, state_batch_stride, bp1)
+            first = (i & (1 << bp0)) != 0
+            if OP == "rxx" or OP == "ryy":
+                j = j ^ (1 << bp0)
+            if controlled:
+                coeff = tl.where(first, 1.0, 0.0)
+                c = tl.where(first, c, 1.0)
+            elif OP == "ryy":
+                coeff = tl.where(first, 1.0, -1.0)
+            elif OP == "rzx":
+                coeff = tl.where(first, -1.0, 1.0)
+            else:
+                coeff = 1.0
+        x = _load_packed_pair(src, i, j, valid, ADJACENT)
+        y = _rotate(x, c, coeff * s, axis)
+        if STORE_STATE:
+            _store_packed_pair(dst, i, j, valid, y, ADJACENT)
+        if BACKWARD:
+            saved = _load_packed_pair(state, i, j, valid, ADJACENT)
             dt = coeff * _generator_grad(y, saved, axis)
+            if GROUPED and not controlled:
+                saved0 = _load_packed_pair(state, i0, j0, valid, False)
+                dt += sign * _generator_grad(y0, saved0, axis)
             _accumulate(grad_theta, dt, angle_sign, IS_BATCH_PARAM)
 
     @triton.jit(do_not_specialize=_PAIR_ARGS)
@@ -444,9 +493,17 @@ def _apply_angle(state, theta, bits, op, sign, *, backward=False, saved_state=No
     out = torch.empty_like(state) if need_state else None
     grad_theta = torch.zeros_like(theta) if backward else None
     if op in ROT_2Q_ARITY:
+        # Four amplitudes per lane reduce indexing and gradient atomics on large batches.
+        grouped = state.numel() >= (1 << 22)
+        symmetric = op in ("rxx", "ryy")
+        # Pair across the larger stride so neighboring lanes access contiguous amplitudes.
+        if symmetric and bits[0] > bits[1]:
+            args = (int(batch_param), bits[1], bits[0], sign)
+        adjacent = not grouped and not symmetric and bits[1] == 0 and state.ndim > 9
         saved = torch.view_as_real(saved_state) if backward else None
-        _launch(_tq_rot_2q_kernel, state, out if need_state else state, 2,
+        _launch(_tq_rot_2q_kernel, state, out if need_state else state, 4 if grouped else 2,
                 (theta, saved, grad_theta), args, OP=op, BACKWARD=backward,
+                GROUPED=grouped, ADJACENT=adjacent,
                 STORE_STATE=need_state, IS_BATCH_PARAM=batch_param)
         return out, grad_theta
     options = {"AXIS": int(op == "ry")} if rot else {"OP_KIND": _PARAM_KIND[op]}
@@ -632,7 +689,8 @@ def _fixed_forward(state, bits, op, inverse):
     if op in FIXED_1Q_ARITY or op == "conj_y":
         if inverse and op in ("sx", "sxdg"):
             op = "sxdg" if op == "sx" else "sx"
-        _launch(_tq_fixed_1q_kernel, state, out, 2, (), bits, OP=op)
+        _launch(_tq_fixed_1q_kernel, state, out, 2, (), bits, OP=op,
+                ADJACENT=bits[0] == 0 and state.ndim > 9)
     elif op == "cnot":
         _launch(_tq_cx_kernel, state, out, 1, (), bits)
     elif op == "swap":
