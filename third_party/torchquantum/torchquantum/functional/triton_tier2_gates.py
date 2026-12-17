@@ -13,6 +13,7 @@ if triton is not None:
     from .triton_kernels import _pair_indices
 
     _ROT_ARGS = ["pair_count", "state_batch_stride", "param_batch_stride", "bit_pos"]
+    _ROT2_ARGS = ["pair_count", "state_batch_stride", "param_batch_stride", "bp0", "bp1"]
     _PAIR_ARGS = ["pair_count", "state_batch_stride", "ry_stride", "rz_stride", "bit_pos"]
     _DIAG_ARGS = ["amp_count", "state_batch_stride", "param_batch_stride", "bp0", "bp1"]
 
@@ -98,6 +99,61 @@ if triton is not None:
         if NEED_PARAM_GRAD:
             x = _load_pair(state, i, j, valid)
             _accumulate(grad_theta, _generator_grad(dx, x, AXIS), angle_sign, IS_BATCH_PARAM)
+
+    @triton.jit(do_not_specialize=["pair_count", "state_batch_stride", "bit_pos"])
+    def _tq_fixed_1q_kernel(state, out, pair_count, state_batch_stride, bit_pos,
+                            OP: tl.constexpr, BLOCK: tl.constexpr):
+        pair = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        valid = pair < pair_count
+        i, j = _pair_indices(pair, state_batch_stride, bit_pos)
+        ar, ai, br, bi = _load_pair(state, i, j, valid)
+        if OP == "hadamard":
+            k = 0.7071067811865476
+            y = ((ar + br) * k, (ai + bi) * k, (ar - br) * k, (ai - bi) * k)
+        elif OP == "paulix":
+            y = (br, bi, ar, ai)
+        elif OP == "pauliy":
+            y = (bi, -br, -ai, ar)
+        elif OP == "conj_y":
+            y = (-bi, br, ai, -ar)
+        else:
+            sr, si = (ar + br) * 0.5, (ai + bi) * 0.5
+            k = 0.5 if OP == "sx" else -0.5
+            dr, di = (ar - br) * k, (ai - bi) * k
+            y = (sr - di, si + dr, sr + di, si - dr)
+        _store_pair(out, i, j, valid, y)
+
+    @triton.jit(do_not_specialize=_ROT2_ARGS)
+    def _tq_rot_2q_kernel(src, dst, theta, state, grad_theta, pair_count, state_batch_stride,
+                          param_batch_stride, bp0, bp1, angle_sign, OP: tl.constexpr,
+                          BACKWARD: tl.constexpr, STORE_STATE: tl.constexpr,
+                          IS_BATCH_PARAM: tl.constexpr, BLOCK: tl.constexpr):
+        pair = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        valid = pair < pair_count
+        i, j = _pair_indices(pair, state_batch_stride, bp1)
+        first = (i & (1 << bp0)) != 0
+        if OP == "rxx" or OP == "ryy":
+            # Pair 00 with 11 and 10 with 01. Each amplitude is visited once.
+            j = j ^ (1 << bp0)
+        c, s = _half_trig(theta, param_batch_stride, angle_sign)
+        if OP == "crx" or OP == "cry":
+            coeff = tl.where(first, 1.0, 0.0)
+            c = tl.where(first, c, 1.0)
+        elif OP == "ryy":
+            coeff = tl.where(first, 1.0, -1.0)
+        elif OP == "rzx":
+            coeff = tl.where(first, -1.0, 1.0)
+        else:
+            coeff = 1.0
+        axis: tl.constexpr = 1 if OP == "cry" else 0
+        x = _load_pair(src, i, j, valid)
+        y = _rotate(x, c, coeff * (-s if BACKWARD else s), axis)
+        if STORE_STATE:
+            _store_pair(dst, i, j, valid, y)
+        if BACKWARD:
+            saved = _load_pair(state, i, j, valid)
+            dt = coeff * _generator_grad(y, saved, axis)
+            _accumulate(grad_theta, dt, angle_sign, IS_BATCH_PARAM)
 
     @triton.jit(do_not_specialize=_PAIR_ARGS)
     def _tq_ry_rz_fwd_kernel(state, out, ry, rz, pair_count, state_batch_stride,
@@ -268,6 +324,8 @@ if triton is not None:
             _accumulate(grad_theta, coeff * (di * xr - dr * xi), angle_sign, IS_BATCH_PARAM)
 
 
+FIXED_1Q_ARITY = {"hadamard": 1, "paulix": 1, "pauliy": 1, "sx": 1, "sxdg": 1}
+ROT_2Q_ARITY = {"crx": 2, "cry": 2, "rxx": 2, "ryy": 2, "rzx": 2}
 FIXED_DIAG_ARITY = {"pauliz": 1, "s": 1, "sdg": 1, "t": 1, "tdg": 1,
                     "cz": 2, "cs": 2, "csdg": 2, "ccz": 3}
 PARAM_DIAG_ARITY = {"rz": 1, "phaseshift": 1, "u1": 1, "rzz": 2,
@@ -381,14 +439,19 @@ def _angle_kernel(rot, backward):
 def _apply_angle(state, theta, bits, op, sign, *, backward=False, saved_state=None,
                  need_state=True):
     rot = op in ("rx", "ry")
-    options = {"AXIS": int(op == "ry")} if rot else {"OP_KIND": _PARAM_KIND[op]}
     batch_param = theta.numel() > 1
     args = (int(batch_param), *bits, sign)
     out = torch.empty_like(state) if need_state else None
-    grad_theta = None
+    grad_theta = torch.zeros_like(theta) if backward else None
+    if op in ROT_2Q_ARITY:
+        saved = torch.view_as_real(saved_state) if backward else None
+        _launch(_tq_rot_2q_kernel, state, out if need_state else state, 2,
+                (theta, saved, grad_theta), args, OP=op, BACKWARD=backward,
+                STORE_STATE=need_state, IS_BATCH_PARAM=batch_param)
+        return out, grad_theta
+    options = {"AXIS": int(op == "ry")} if rot else {"OP_KIND": _PARAM_KIND[op]}
     pointers = (theta,)
     if backward:
-        grad_theta = torch.zeros_like(theta)
         pointers += (torch.view_as_real(saved_state), grad_theta)
         options.update(NEED_STATE_GRAD=need_state, NEED_PARAM_GRAD=True, IS_BATCH_PARAM=batch_param)
     _launch(_angle_kernel(rot, backward), state, out if need_state else state,
@@ -400,7 +463,12 @@ def triton_angle_bwd_direct(state_in, theta, grad_out, wires, op, inverse=False,
                             need_state_grad=True):
     """Apply an angle gate's VJP and restore the original parameter layout."""
     rot = op in ("rx", "ry")
-    arity = 1 if rot else _gate_arity(op, PARAM_DIAG_ARITY)
+    if rot:
+        arity = 1
+    elif op in ROT_2Q_ARITY:
+        arity = ROT_2Q_ARITY[op]
+    else:
+        arity = _gate_arity(op, PARAM_DIAG_ARITY)
     wires = _wires(wires, _n_qubit(state_in), arity)
     if (grad_out.shape != state_in.shape or grad_out.dtype != state_in.dtype
             or grad_out.device != state_in.device):
@@ -561,7 +629,11 @@ def triton_apply_ry_rz_pair_density(density, ry_theta, rz_theta, wire, inverse=F
 
 def _fixed_forward(state, bits, op, inverse):
     out = torch.empty_like(state)
-    if op == "cnot":
+    if op in FIXED_1Q_ARITY or op == "conj_y":
+        if inverse and op in ("sx", "sxdg"):
+            op = "sxdg" if op == "sx" else "sx"
+        _launch(_tq_fixed_1q_kernel, state, out, 2, (), bits, OP=op)
+    elif op == "cnot":
         _launch(_tq_cx_kernel, state, out, 1, (), bits)
     elif op == "swap":
         _launch(_tq_swap_kernel, state, out, 1, (), bits)
@@ -593,8 +665,17 @@ def _fixed_gate(state, wires, op, arity, inverse, density):
     out = _ApplyFixed.apply(state, _bits(state, wires), op, inverse)
     if density:
         bra = _bits(state, (n + w for w in wires))
-        out = _ApplyFixed.apply(out, bra, op, not inverse)
+        bra_op = "conj_y" if op == "pauliy" else op
+        out = _ApplyFixed.apply(out, bra, bra_op, not inverse)
     return out
+
+
+def triton_apply_fixed_1q(state, wires, op, inverse=False):
+    return _fixed_gate(state, wires, op, _gate_arity(op, FIXED_1Q_ARITY), inverse, False)
+
+
+def triton_apply_fixed_1q_density(density, wires, op, inverse=False):
+    return _fixed_gate(density, wires, op, _gate_arity(op, FIXED_1Q_ARITY), inverse, True)
 
 
 def triton_apply_cnot(state, wires, inverse=False):
@@ -671,24 +752,32 @@ def triton_apply_fixed_diag_density(density, wires, op, inverse=False):
     return _fixed_gate(density, wires, op, _gate_arity(op, FIXED_DIAG_ARITY), inverse, True)
 
 
-def _param_diag(state, theta, wires, op, inverse, density):
+def _param_gate(state, theta, wires, op, arity, inverse, density):
     n = _n_qubit(state, density)
-    wires = _wires(wires, n, _gate_arity(op, PARAM_DIAG_ARITY))
+    wires = _wires(wires, n, arity)
     theta = _angle(theta, state)
     pad = (0,) * (2 - len(wires))
     out = _ApplyAngle.apply(state, theta, _bits(state, wires) + pad, op, inverse)
     if density:
         bra = _bits(state, (n + w for w in wires))
-        out = _ApplyAngle.apply(out, theta, bra + pad, op, not inverse)
+        out = _ApplyAngle.apply(out, theta, bra + pad, op, inverse if op == "cry" else not inverse)
     return out
 
 
+def triton_apply_rot_2q(state, theta, wires, op, inverse=False):
+    return _param_gate(state, theta, wires, op, _gate_arity(op, ROT_2Q_ARITY), inverse, False)
+
+
+def triton_apply_rot_2q_density(density, theta, wires, op, inverse=False):
+    return _param_gate(density, theta, wires, op, _gate_arity(op, ROT_2Q_ARITY), inverse, True)
+
+
 def triton_apply_param_diag(state, theta, wires, op, inverse=False):
-    return _param_diag(state, theta, wires, op, inverse, False)
+    return _param_gate(state, theta, wires, op, _gate_arity(op, PARAM_DIAG_ARITY), inverse, False)
 
 
 def triton_apply_param_diag_density(density, theta, wires, op, inverse=False):
-    return _param_diag(density, theta, wires, op, inverse, True)
+    return _param_gate(density, theta, wires, op, _gate_arity(op, PARAM_DIAG_ARITY), inverse, True)
 
 
 __all__ = [
@@ -696,6 +785,8 @@ __all__ = [
     "triton_angle_bwd_direct",
     "triton_ry_rz_pair_bwd_direct",
     "triton_apply_rot_1q", "triton_apply_rot_1q_density",
+    "triton_apply_rot_2q", "triton_apply_rot_2q_density",
+    "triton_apply_fixed_1q", "triton_apply_fixed_1q_density",
     "triton_apply_ry_rz_pair", "triton_apply_ry_rz_pair_density",
     "triton_apply_cnot", "triton_apply_cnot_density",
     "triton_apply_swap", "triton_apply_swap_density",

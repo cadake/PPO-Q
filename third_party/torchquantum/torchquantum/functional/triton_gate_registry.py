@@ -87,7 +87,7 @@ def try_registered_bwd_direct(name, state_in, param, grad_out, wires, inverse, n
 
 
 def _register_builtin(name, arity, family, aliases=()):
-    angle = family in ("rot_1q", "param_diag")
+    angle = family in ("rot_1q", "rot_2q", "param_diag")
     reversible = family == "reversible_3q"
     module = three_qubit if reversible else tier2
 
@@ -108,7 +108,7 @@ def _register_builtin(name, arity, family, aliases=()):
                 return fn(tensor, wires, name)
             if angle:
                 return fn(tensor, params, wires[0] if family == "rot_1q" else wires, name, inverse)
-            if family == "fixed_diag":
+            if family in ("fixed_diag", "fixed_1q"):
                 return fn(tensor, wires, name, inverse)
             return fn(tensor, wires, inverse)
 
@@ -123,7 +123,13 @@ def _register_builtin(name, arity, family, aliases=()):
 
 
 def _register_builtin_gates():
-    aliases = {"phaseshift": ("p",), "rzz": ("zz",), "cu1": ("cp", "cphase", "cr")}
+    aliases = {"phaseshift": ("p",), "rzz": ("zz",), "cu1": ("cp", "cphase", "cr"),
+               "hadamard": ("h",), "paulix": ("x",), "pauliy": ("y",),
+               "rxx": ("xx",), "ryy": ("yy",), "rzx": ("zx",)}
+    for name, arity in tier2.FIXED_1Q_ARITY.items():
+        _register_builtin(name, arity, "fixed_1q", aliases.get(name, ()))
+    for name, arity in tier2.ROT_2Q_ARITY.items():
+        _register_builtin(name, arity, "rot_2q", aliases.get(name, ()))
     for name in ("rx", "ry"):
         _register_builtin(name, 1, "rot_1q")
     for name, arity in tier2.PARAM_DIAG_ARITY.items():
