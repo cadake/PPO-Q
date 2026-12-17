@@ -24,7 +24,9 @@ FIXED = ("hadamard", "paulix", "pauliy", "sx", "sxdg",
 DIAGONAL = ("rz", "phaseshift", "u1", "rzz", "crz", "cu1")
 PERMUTATIONS = ("cnot", "swap")
 DIRECT = ("cx_sequence", "ry_rz_pair")
-HOTSPOTS = ("ry", "rz", "rx", "cz", "cnot", "swap", "rzz", "MeasureAll", "cx_sequence")
+HOTSPOTS = ("ry", "rz", "rx", "cz", "cnot", "swap", "rzz",
+            "hadamard", "paulix", "pauliy", "sx", "sxdg",
+            "crx", "cry", "rxx", "ryy", "rzx", "MeasureAll", "cx_sequence")
 LAYER_SIZES = ((4, 256), (8, 256), (10, 256), (12, 256), (14, 64),
                (14, 256), (16, 64), (18, 16), (19, 16))
 
